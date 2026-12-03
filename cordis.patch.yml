@@ -1,0 +1,8 @@
+# dsh-lan-share bundle patch.
+#
+# One Host row owns everything: the loopback control API, the LAN share
+# listener, UDP discovery and the guest-side mirror proxy. The browser half is
+# loaded from this same package through the `dsh.client` manifest.
+- insert:
+    - id: lan-share
+      name: 'dsh-lan-share'
