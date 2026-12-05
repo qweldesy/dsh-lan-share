@@ -1,4 +1,4 @@
-// dsh-lan-share screen agent.
+﻿// dsh-lan-share screen agent.
 //
 // Compiled on demand with the .NET Framework C# compiler that ships with
 // Windows (csc.exe). It captures the whole desktop and injects mouse and
@@ -89,6 +89,15 @@ internal static class ScreenAgent
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint period);
+    [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32.dll", SetLastError = true)] private static extern bool StretchBlt(IntPtr destDc, int destX, int destY, int destWidth, int destHeight, IntPtr srcDc, int srcX, int srcY, int srcWidth, int srcHeight, int rop);
+    [DllImport("gdi32.dll")] private static extern int SetStretchBltMode(IntPtr dc, int mode);
+    [DllImport("gdi32.dll", SetLastError = true)] private static extern bool BitBlt(IntPtr destDc, int destX, int destY, int width, int height, IntPtr srcDc, int srcX, int srcY, int rop);
+
+    private const int SRCCOPY = 0x00CC0020;
+    private const int STRETCH_COLORONCOLOR = 3;
 
     private static int _targetWidth = 1280;
     private static long _quality = 65;
@@ -112,21 +121,41 @@ internal static class ScreenAgent
             // Older Windows: ignore.
         }
 
+        try
+        {
+            timeBeginPeriod(1);
+        }
+        catch
+        {
+            // Timer resolution is only an optimisation.
+        }
+
         var input = new Thread(ReadCommands) { IsBackground = true };
         input.Start();
 
         Stream output = Console.OpenStandardOutput();
         var encoder = GetEncoder();
-        var parameters = new EncoderParameters(1);
 
         var lastWidth = -1;
         var lastHeight = -1;
+        var stripCount = 0;
+        var stripHeight = 0;
+        Bitmap[] stripBitmaps = null;
+        Graphics[] stripGraphics = null;
+        MemoryStream[] stripBuffers = null;
+        EncoderParameters[] stripParameters = null;
+        Bitmap srcBitmap = null;
+        Graphics srcGraphics = null;
+        var header = new byte[9];
+        var stripHeader = new byte[8];
+        var stopwatch = new System.Diagnostics.Stopwatch();
+        var quality = -1L;
 
         while (true)
         {
             if (_paused)
             {
-                Thread.Sleep(50);
+                Thread.Sleep(20);
                 continue;
             }
 
@@ -143,47 +172,152 @@ internal static class ScreenAgent
             var scale = Math.Min(1.0, (double)_targetWidth / width);
             var outWidth = Math.Max(2, (int)Math.Round(width * scale));
             var outHeight = Math.Max(2, (int)Math.Round(height * scale));
-            if (outWidth != lastWidth || outHeight != lastHeight)
+            var lanes = outWidth >= 1200 ? 2 : 1;
+            if (outWidth != lastWidth || outHeight != lastHeight || lanes != stripCount)
             {
+                DisposeStrips(stripGraphics, stripBitmaps);
+                if (srcGraphics != null) { srcGraphics.Dispose(); srcGraphics = null; }
+                if (srcBitmap != null) { srcBitmap.Dispose(); srcBitmap = null; }
+                srcBitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+                srcGraphics = Graphics.FromImage(srcBitmap);
+                stripCount = lanes;
+                stripHeight = (int)Math.Ceiling((double)outHeight / stripCount);
+                stripBitmaps = new Bitmap[stripCount];
+                stripGraphics = new Graphics[stripCount];
+                stripBuffers = new MemoryStream[stripCount];
+                stripParameters = new EncoderParameters[stripCount];
+                for (var index = 0; index < stripCount; index++)
+                {
+                    var laneHeight = index == stripCount - 1 ? outHeight - index * stripHeight : stripHeight;
+                    stripBitmaps[index] = new Bitmap(outWidth, laneHeight, PixelFormat.Format24bppRgb);
+                    stripGraphics[index] = Graphics.FromImage(stripBitmaps[index]);
+                    stripBuffers[index] = new MemoryStream(1 << 18);
+                    stripParameters[index] = new EncoderParameters(1);
+                    stripParameters[index].Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, _quality);
+                }
                 lastWidth = outWidth;
                 lastHeight = outHeight;
-                Warn(string.Format("screen {0}x{1} -> {2}x{3}", width, height, outWidth, outHeight));
+                Warn(string.Format("screen {0}x{1} -> {2}x{3} strips={4}", width, height, outWidth, outHeight, stripCount));
             }
+
+            stopwatch.Restart();
 
             try
             {
-                using (var bitmap = new Bitmap(outWidth, outHeight, PixelFormat.Format24bppRgb))
-                {
-                    using (var graphics = Graphics.FromImage(bitmap))
-                    {
-                        graphics.CopyFromScreen(left, top, 0, 0, new Size(outWidth, outHeight), CopyPixelOperation.SourceCopy);
-                    }
+                var screenDc = GetDC(IntPtr.Zero);
+                if (screenDc == IntPtr.Zero) throw new InvalidOperationException("GetDC failed");
 
-                    parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, _quality);
-                    using (var buffer = new MemoryStream())
+                var srcDc = srcGraphics.GetHdc();
+                try
+                {
+                    BitBlt(srcDc, 0, 0, width, height, screenDc, left, top, SRCCOPY);
+
+                    for (var index = 0; index < stripCount; index++)
                     {
-                        bitmap.Save(buffer, encoder, parameters);
-                        var bytes = buffer.GetBuffer();
-                        var length = (int)buffer.Length;
-                        var header = new byte[4];
-                        header[0] = (byte)(length & 0xFF);
-                        header[1] = (byte)((length >> 8) & 0xFF);
-                        header[2] = (byte)((length >> 16) & 0xFF);
-                        header[3] = (byte)((length >> 24) & 0xFF);
-                        output.Write(header, 0, 4);
-                        output.Write(bytes, 0, length);
-                        output.Flush();
+                        var laneHeight = stripBitmaps[index].Height;
+                        var srcTop = (int)Math.Round((double)index * stripHeight * height / outHeight);
+                        var srcHeight = (int)Math.Round((double)laneHeight * height / outHeight);
+                        if (index == stripCount - 1) srcHeight = height - srcTop;
+                        var destDc = stripGraphics[index].GetHdc();
+                        try
+                        {
+                            SetStretchBltMode(destDc, STRETCH_COLORONCOLOR);
+                            StretchBlt(destDc, 0, 0, outWidth, laneHeight, srcDc, 0, srcTop, width, srcHeight, SRCCOPY);
+                        }
+                        finally
+                        {
+                            stripGraphics[index].ReleaseHdc(destDc);
+                        }
                     }
                 }
+                finally
+                {
+                    srcGraphics.ReleaseHdc(srcDc);
+                    ReleaseDC(IntPtr.Zero, screenDc);
+                }
+
+                if (quality != _quality)
+                {
+                    quality = _quality;
+                    for (var index = 0; index < stripCount; index++)
+                    {
+                        stripParameters[index].Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                    }
+                }
+
+                System.Threading.Tasks.Parallel.For(0, stripCount, (index) =>
+                {
+                    stripBuffers[index].SetLength(0);
+                    stripBitmaps[index].Save(stripBuffers[index], encoder, stripParameters[index]);
+                });
+
+                header[0] = (byte)'L';
+                header[1] = (byte)'S';
+                header[2] = (byte)'F';
+                header[3] = (byte)'2';
+                header[4] = (byte)(outWidth & 0xFF);
+                header[5] = (byte)((outWidth >> 8) & 0xFF);
+                header[6] = (byte)(outHeight & 0xFF);
+                header[7] = (byte)((outHeight >> 8) & 0xFF);
+                header[8] = (byte)stripCount;
+                output.Write(header, 0, 9);
+
+                for (var index = 0; index < stripCount; index++)
+                {
+                    var y = index == stripCount - 1 ? outHeight - stripBitmaps[index].Height : index * stripHeight;
+                    var laneHeight = stripBitmaps[index].Height;
+                    var length = (int)stripBuffers[index].Length;
+                    stripHeader[0] = (byte)(y & 0xFF);
+                    stripHeader[1] = (byte)((y >> 8) & 0xFF);
+                    stripHeader[2] = (byte)(laneHeight & 0xFF);
+                    stripHeader[3] = (byte)((laneHeight >> 8) & 0xFF);
+                    stripHeader[4] = (byte)(length & 0xFF);
+                    stripHeader[5] = (byte)((length >> 8) & 0xFF);
+                    stripHeader[6] = (byte)((length >> 16) & 0xFF);
+                    stripHeader[7] = (byte)((length >> 24) & 0xFF);
+                    output.Write(stripHeader, 0, 8);
+                    output.Write(stripBuffers[index].GetBuffer(), 0, length);
+                }
+
+                output.Flush();
             }
             catch (Exception error)
             {
                 Warn("capture failed: " + error.Message);
                 Thread.Sleep(250);
+                continue;
             }
 
-            var delay = Math.Max(16, 1000 / Math.Max(1, _fps));
-            Thread.Sleep(delay);
+            var budget = 1000 / Math.Max(1, _fps);
+            var spent = (int)stopwatch.ElapsedMilliseconds;
+            var rest = budget - spent;
+            if (rest > 1)
+            {
+                Thread.Sleep(rest);
+            }
+            else if (rest > 0)
+            {
+                Thread.Yield();
+            }
+        }
+    }
+
+    private static void DisposeStrips(Graphics[] graphics, Bitmap[] bitmaps)
+    {
+        if (graphics != null)
+        {
+            foreach (var item in graphics)
+            {
+                if (item != null) item.Dispose();
+            }
+        }
+
+        if (bitmaps != null)
+        {
+            foreach (var item in bitmaps)
+            {
+                if (item != null) item.Dispose();
+            }
         }
     }
 
@@ -236,7 +370,7 @@ internal static class ScreenAgent
                 var parts = rest.Split(' ');
                 if (parts.Length >= 1) _targetWidth = Math.Max(320, Math.Min(3840, int.Parse(parts[0])));
                 if (parts.Length >= 2) _quality = Math.Max(20, Math.Min(95, long.Parse(parts[1])));
-                if (parts.Length >= 3) _fps = Math.Max(1, Math.Min(30, int.Parse(parts[2])));
+                if (parts.Length >= 3) _fps = Math.Max(1, Math.Min(60, int.Parse(parts[2])));
                 break;
             }
 
