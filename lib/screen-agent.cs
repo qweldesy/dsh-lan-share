@@ -99,6 +99,398 @@ internal static class ScreenAgent
     private const int SRCCOPY = 0x00CC0020;
     private const int STRETCH_COLORONCOLOR = 3;
 
+    // --------------------------------------------------------- GDI DIB buffers
+    //
+    // Capturing into DIB sections and scaling with StretchBlt keeps everything
+    // inside GDI. GDI+ is only used to encode the finished DIB into JPEG.
+
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFO info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+    [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER
+    {
+        public int Size;
+        public int Width;
+        public int Height;
+        public short Planes;
+        public short BitCount;
+        public int Compression;
+        public int SizeImage;
+        public int XPelsPerMeter;
+        public int YPelsPerMeter;
+        public int ClrUsed;
+        public int ClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFO
+    {
+        public BITMAPINFOHEADER Header;
+        public int Colors;
+    }
+
+    private static IntPtr _screenDc;
+    private static IntPtr memDc;
+    private static IntPtr memDib;
+    private static IntPtr memBits;
+    private static IntPtr[] stripDcs;
+    private static IntPtr[] stripDibs;
+    private static IntPtr[] stripBits;
+    private static int[] stripHeights;
+    private static int[] stripStrides;
+    private static int laneCount;
+
+    private static int StrideOf(int width)
+    {
+        return ((width * 3 + 3) / 4) * 4;
+    }
+
+    private static IntPtr CreateDib(int width, int height, out IntPtr bits)
+    {
+        var info = new BITMAPINFO();
+        info.Header.Size = 40;
+        info.Header.Width = width;
+        info.Header.Height = -height;
+        info.Header.Planes = 1;
+        info.Header.BitCount = 24;
+        info.Header.Compression = 0;
+        info.Header.SizeImage = StrideOf(width) * height;
+        return CreateDIBSection(_screenDc, ref info, 0, out bits, IntPtr.Zero, 0);
+    }
+
+    private static void DisposeGdi()
+    {
+        if (stripDcs != null)
+        {
+            foreach (var dc in stripDcs)
+            {
+                if (dc != IntPtr.Zero) DeleteDC(dc);
+            }
+        }
+
+        if (stripDibs != null)
+        {
+            foreach (var dib in stripDibs)
+            {
+                if (dib != IntPtr.Zero) DeleteObject(dib);
+            }
+        }
+
+        stripDcs = null;
+        stripDibs = null;
+        stripBits = null;
+        stripHeights = null;
+        stripStrides = null;
+        laneCount = 0;
+        if (memDc != IntPtr.Zero)
+        {
+            DeleteDC(memDc);
+            memDc = IntPtr.Zero;
+        }
+
+        if (memDib != IntPtr.Zero)
+        {
+            DeleteObject(memDib);
+            memDib = IntPtr.Zero;
+        }
+    }
+
+    // ------------------------------------------------------------ DXGI capture
+    //
+    // Desktop Duplication gives us dirty rectangles so we only BitBlt the parts
+    // of the screen that actually changed. It is optional: if anything in the
+    // chain fails we fall back to full GDI captures.
+
+    [DllImport("d3d11.dll")]
+    private static extern int D3D11CreateDevice(IntPtr adapter, int driverType, IntPtr software, uint flags, IntPtr featureLevels, uint featureLevelsCount, uint sdkVersion, out IntPtr device, out uint featureLevel, out IntPtr context);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetAdapterFn(IntPtr self, out IntPtr adapter);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EnumOutputsFn(IntPtr self, uint index, out IntPtr output);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DuplicateOutputFn(IntPtr self, IntPtr device, IntPtr duplicateOut);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AcquireFrameFn(IntPtr self, uint timeout, IntPtr frameInfo, out IntPtr resource);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DirtyRectsFn(IntPtr self, uint bufferSize, IntPtr rects, ref uint required);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int ReleaseFrameFn(IntPtr self);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetOutputDescFn(IntPtr self, IntPtr desc);
+
+    private static Guid IidDxgiDevice = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+    private static Guid IidOutput1 = new Guid("00cddea8-939b-4b83-a340-a685226666cc");
+
+    private struct RectI
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    private static int _dxgiState; // 0 = untried, 1 = active, 2 = unavailable
+    private static IntPtr _d3dDevice;
+    private static IntPtr _duplication;
+    private static IntPtr _frameInfo;
+    private static IntPtr _rectBuffer;
+    private static int _outputLeft;
+    private static int _outputTop;
+    private static int _pointerX = int.MinValue;
+    private static int _pointerY = int.MinValue;
+    private static int _statFrames;
+    private static int _statWait;
+    private static int _statNoChange;
+    private static double _statMs;
+    private static readonly RectI[] _rects = new RectI[2048];
+    private static int _rectCount;
+    private static int _viewLeft;
+    private static int _viewTop;
+    private static int _viewWidth;
+    private static int _viewHeight;
+
+    private static IntPtr Slot(IntPtr obj, int index)
+    {
+        return Marshal.ReadIntPtr(Marshal.ReadIntPtr(obj), index * IntPtr.Size);
+    }
+
+    private static T Fn<T>(IntPtr obj, int index) where T : class
+    {
+        return (T)(object)Marshal.GetDelegateForFunctionPointer(Slot(obj, index), typeof(T));
+    }
+
+    private static bool TryInitDxgi()
+    {
+        try
+        {
+            IntPtr device;
+            IntPtr context;
+            uint level;
+            var hr = D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0x20, IntPtr.Zero, 0, 7, out device, out level, out context);
+            if (hr < 0) return false;
+
+            IntPtr dxgiDevice;
+            hr = Marshal.QueryInterface(device, ref IidDxgiDevice, out dxgiDevice);
+            if (hr < 0) return false;
+
+            IntPtr adapter;
+            hr = Fn<GetAdapterFn>(dxgiDevice, 7)(dxgiDevice, out adapter);
+            if (hr < 0 || adapter == IntPtr.Zero) return false;
+
+            IntPtr output;
+            hr = Fn<EnumOutputsFn>(adapter, 7)(adapter, 0, out output);
+            if (hr < 0 || output == IntPtr.Zero) return false;
+
+            IntPtr output1;
+            hr = Marshal.QueryInterface(output, ref IidOutput1, out output1);
+            if (hr < 0) return false;
+
+            var holder = Marshal.AllocHGlobal(IntPtr.Size);
+            try
+            {
+                Marshal.WriteIntPtr(holder, IntPtr.Zero);
+                hr = Fn<DuplicateOutputFn>(output1, 22)(output1, device, holder);
+                _duplication = Marshal.ReadIntPtr(holder);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(holder);
+            }
+
+            if (hr < 0 || _duplication == IntPtr.Zero) return false;
+
+            var desc = Marshal.AllocHGlobal(128);
+            try
+            {
+                Fn<GetOutputDescFn>(output1, 7)(output1, desc);
+                _outputLeft = Marshal.ReadInt32(desc, 64);
+                _outputTop = Marshal.ReadInt32(desc, 68);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(desc);
+            }
+
+            _d3dDevice = device;
+            _frameInfo = Marshal.AllocHGlobal(256);
+            _rectBuffer = Marshal.AllocHGlobal(16 * 2048);
+            Warn(string.Format("dxgi duplication active (output at {0},{1})", _outputLeft, _outputTop));
+            return true;
+        }
+        catch (Exception error)
+        {
+            Warn("dxgi init failed: " + error.Message);
+            return false;
+        }
+    }
+
+    private static bool EnsureDxgi()
+    {
+        if (_dxgiState == 1) return true;
+        if (_dxgiState == 2) return false;
+        if (TryInitDxgi())
+        {
+            _dxgiState = 1;
+            return true;
+        }
+
+        _dxgiState = 2;
+        return false;
+    }
+
+    private static void AddRect(int left, int top, int right, int bottom)
+    {
+        if (_rectCount >= _rects.Length) return;
+        var x0 = Math.Max(0, left - _viewLeft);
+        var y0 = Math.Max(0, top - _viewTop);
+        var x1 = Math.Min(_viewWidth, right - _viewLeft);
+        var y1 = Math.Min(_viewHeight, bottom - _viewTop);
+        if (x1 - x0 < 1 || y1 - y0 < 1) return;
+        _rects[_rectCount].Left = x0;
+        _rects[_rectCount].Top = y0;
+        _rects[_rectCount].Right = x1;
+        _rects[_rectCount].Bottom = y1;
+        _rectCount++;
+    }
+
+    private static bool RectsTouch(RectI a, RectI b)
+    {
+        return a.Left <= b.Right && b.Left <= a.Right && a.Top <= b.Bottom && b.Top <= a.Bottom;
+    }
+
+    private static RectI Union(RectI a, RectI b)
+    {
+        var result = new RectI();
+        result.Left = Math.Min(a.Left, b.Left);
+        result.Top = Math.Min(a.Top, b.Top);
+        result.Right = Math.Max(a.Right, b.Right);
+        result.Bottom = Math.Max(a.Bottom, b.Bottom);
+        return result;
+    }
+
+    private static void MergeRects()
+    {
+        var changed = true;
+        while (changed && _rectCount > 1)
+        {
+            changed = false;
+            for (var i = 0; i < _rectCount && !changed; i++)
+            {
+                for (var j = i + 1; j < _rectCount; j++)
+                {
+                    if (!RectsTouch(_rects[i], _rects[j])) continue;
+                    _rects[i] = Union(_rects[i], _rects[j]);
+                    _rects[j] = _rects[_rectCount - 1];
+                    _rectCount--;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <summary>Collects changed screen regions. Returns false when nothing changed.</summary>
+    private static bool AcquireRegions(out bool fullFrame)
+    {
+        fullFrame = false;
+        var acquire = Fn<AcquireFrameFn>(_duplication, 8);
+        IntPtr resource;
+        var code = acquire(_duplication, 8, _frameInfo, out resource);
+        if (code != 0)
+        {
+            if (code == unchecked((int)0x887A0026) || code == unchecked((int)0x887A0005))
+            {
+                Warn("dxgi lost, resetting");
+                _dxgiState = 0;
+                _duplication = IntPtr.Zero;
+                fullFrame = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        _rectCount = 0;
+        try
+        {
+            uint required = 16 * 2048;
+            var dirty = Fn<DirtyRectsFn>(_duplication, 9);
+            var rectHr = dirty(_duplication, 16 * 2048, _rectBuffer, ref required);
+            if (rectHr == 0 && required > 0)
+            {
+                var count = (int)(required / 16);
+                if (count >= _rects.Length)
+                {
+                    fullFrame = true;
+                }
+                else
+                {
+                    for (var index = 0; index < count; index++)
+                    {
+                        var offset = index * 16;
+                        AddRect(
+                            Marshal.ReadInt32(_rectBuffer, offset),
+                            Marshal.ReadInt32(_rectBuffer, offset + 4),
+                            Marshal.ReadInt32(_rectBuffer, offset + 8),
+                            Marshal.ReadInt32(_rectBuffer, offset + 12));
+                    }
+                }
+            }
+
+            // The duplicated surface has no cursor, but our BitBlt does. Include
+            // the old and new pointer areas so the cursor moves without trails.
+            var pointerX = Marshal.ReadInt32(_frameInfo, 28);
+            var pointerY = Marshal.ReadInt32(_frameInfo, 32);
+            var pointerVisible = Marshal.ReadInt32(_frameInfo, 36);
+            if (pointerVisible != 0)
+            {
+                if (pointerX != _pointerX || pointerY != _pointerY)
+                {
+                    AddRect(pointerX + _outputLeft - 24, pointerY + _outputTop - 24, pointerX + _outputLeft + 72, pointerY + _outputTop + 72);
+                    if (_pointerX != int.MinValue)
+                    {
+                        AddRect(_pointerX + _outputLeft - 24, _pointerY + _outputTop - 24, _pointerX + _outputLeft + 72, _pointerY + _outputTop + 72);
+                    }
+
+                    _pointerX = pointerX;
+                    _pointerY = pointerY;
+                }
+            }
+        }
+        finally
+        {
+            Fn<ReleaseFrameFn>(_duplication, 14)(_duplication);
+            if (resource != IntPtr.Zero) Marshal.Release(resource);
+        }
+
+        if (fullFrame) return true;
+        if (_rectCount == 0) return false;
+
+        long area = 0;
+        for (var index = 0; index < _rectCount; index++)
+        {
+            area += (long)(_rects[index].Right - _rects[index].Left) * (_rects[index].Bottom - _rects[index].Top);
+        }
+
+        if (area > (long)_viewWidth * _viewHeight / 2)
+        {
+            fullFrame = true;
+        }
+
+        return true;
+    }
+
     private static int _targetWidth = 1280;
     private static long _quality = 65;
     private static int _fps = 10;
@@ -140,12 +532,8 @@ internal static class ScreenAgent
         var lastHeight = -1;
         var stripCount = 0;
         var stripHeight = 0;
-        Bitmap[] stripBitmaps = null;
-        Graphics[] stripGraphics = null;
         MemoryStream[] stripBuffers = null;
         EncoderParameters[] stripParameters = null;
-        Bitmap srcBitmap = null;
-        Graphics srcGraphics = null;
         var header = new byte[9];
         var stripHeader = new byte[8];
         var stopwatch = new System.Diagnostics.Stopwatch();
@@ -173,24 +561,31 @@ internal static class ScreenAgent
             var outWidth = Math.Max(2, (int)Math.Round(width * scale));
             var outHeight = Math.Max(2, (int)Math.Round(height * scale));
             var lanes = outWidth >= 1200 ? 2 : 1;
-            if (outWidth != lastWidth || outHeight != lastHeight || lanes != stripCount)
+            if (outWidth != lastWidth || outHeight != lastHeight || lanes != stripCount || laneCount != lanes)
             {
-                DisposeStrips(stripGraphics, stripBitmaps);
-                if (srcGraphics != null) { srcGraphics.Dispose(); srcGraphics = null; }
-                if (srcBitmap != null) { srcBitmap.Dispose(); srcBitmap = null; }
-                srcBitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
-                srcGraphics = Graphics.FromImage(srcBitmap);
+                DisposeGdi();
                 stripCount = lanes;
+                laneCount = lanes;
                 stripHeight = (int)Math.Ceiling((double)outHeight / stripCount);
-                stripBitmaps = new Bitmap[stripCount];
-                stripGraphics = new Graphics[stripCount];
                 stripBuffers = new MemoryStream[stripCount];
                 stripParameters = new EncoderParameters[stripCount];
+                stripDcs = new IntPtr[stripCount];
+                stripDibs = new IntPtr[stripCount];
+                stripBits = new IntPtr[stripCount];
+                stripHeights = new int[stripCount];
+                stripStrides = new int[stripCount];
+                if (_screenDc == IntPtr.Zero) _screenDc = GetDC(IntPtr.Zero);
+                memDib = CreateDib(width, height, out memBits);
+                memDc = CreateCompatibleDC(_screenDc);
+                SelectObject(memDc, memDib);
                 for (var index = 0; index < stripCount; index++)
                 {
                     var laneHeight = index == stripCount - 1 ? outHeight - index * stripHeight : stripHeight;
-                    stripBitmaps[index] = new Bitmap(outWidth, laneHeight, PixelFormat.Format24bppRgb);
-                    stripGraphics[index] = Graphics.FromImage(stripBitmaps[index]);
+                    stripHeights[index] = laneHeight;
+                    stripStrides[index] = StrideOf(outWidth);
+                    stripDibs[index] = CreateDib(outWidth, laneHeight, out stripBits[index]);
+                    stripDcs[index] = CreateCompatibleDC(_screenDc);
+                    SelectObject(stripDcs[index], stripDibs[index]);
                     stripBuffers[index] = new MemoryStream(1 << 18);
                     stripParameters[index] = new EncoderParameters(1);
                     stripParameters[index].Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, _quality);
@@ -202,38 +597,44 @@ internal static class ScreenAgent
 
             stopwatch.Restart();
 
+            _viewLeft = left;
+            _viewTop = top;
+            _viewWidth = width;
+            _viewHeight = height;
+
+            var fullFrame = !EnsureDxgi();
+            if (!fullFrame && !AcquireRegions(out fullFrame))
+            {
+                Thread.Sleep(1);
+                continue;
+            }
+
             try
             {
-                var screenDc = GetDC(IntPtr.Zero);
-                if (screenDc == IntPtr.Zero) throw new InvalidOperationException("GetDC failed");
+                if (_screenDc == IntPtr.Zero) _screenDc = GetDC(IntPtr.Zero);
+                if (_screenDc == IntPtr.Zero) throw new InvalidOperationException("GetDC failed");
 
-                var srcDc = srcGraphics.GetHdc();
-                try
+                if (fullFrame)
                 {
-                    BitBlt(srcDc, 0, 0, width, height, screenDc, left, top, SRCCOPY);
-
-                    for (var index = 0; index < stripCount; index++)
+                    BitBlt(memDc, 0, 0, width, height, _screenDc, left, top, SRCCOPY);
+                }
+                else
+                {
+                    for (var index = 0; index < _rectCount; index++)
                     {
-                        var laneHeight = stripBitmaps[index].Height;
-                        var srcTop = (int)Math.Round((double)index * stripHeight * height / outHeight);
-                        var srcHeight = (int)Math.Round((double)laneHeight * height / outHeight);
-                        if (index == stripCount - 1) srcHeight = height - srcTop;
-                        var destDc = stripGraphics[index].GetHdc();
-                        try
-                        {
-                            SetStretchBltMode(destDc, STRETCH_COLORONCOLOR);
-                            StretchBlt(destDc, 0, 0, outWidth, laneHeight, srcDc, 0, srcTop, width, srcHeight, SRCCOPY);
-                        }
-                        finally
-                        {
-                            stripGraphics[index].ReleaseHdc(destDc);
-                        }
+                        var rect = _rects[index];
+                        BitBlt(memDc, rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top, _screenDc, left + rect.Left, top + rect.Top, SRCCOPY);
                     }
                 }
-                finally
+
+                for (var index = 0; index < stripCount; index++)
                 {
-                    srcGraphics.ReleaseHdc(srcDc);
-                    ReleaseDC(IntPtr.Zero, screenDc);
+                    var laneHeight = stripHeights[index];
+                    var srcTop = (int)Math.Round((double)index * stripHeight * height / outHeight);
+                    var srcHeight = (int)Math.Round((double)laneHeight * height / outHeight);
+                    if (index == stripCount - 1) srcHeight = height - srcTop;
+                    SetStretchBltMode(stripDcs[index], STRETCH_COLORONCOLOR);
+                    StretchBlt(stripDcs[index], 0, 0, outWidth, laneHeight, memDc, 0, srcTop, width, srcHeight, SRCCOPY);
                 }
 
                 if (quality != _quality)
@@ -248,7 +649,10 @@ internal static class ScreenAgent
                 System.Threading.Tasks.Parallel.For(0, stripCount, (index) =>
                 {
                     stripBuffers[index].SetLength(0);
-                    stripBitmaps[index].Save(stripBuffers[index], encoder, stripParameters[index]);
+                    using (var bitmap = new Bitmap(outWidth, stripHeights[index], stripStrides[index], PixelFormat.Format24bppRgb, stripBits[index]))
+                    {
+                        bitmap.Save(stripBuffers[index], encoder, stripParameters[index]);
+                    }
                 });
 
                 header[0] = (byte)'L';
@@ -264,8 +668,8 @@ internal static class ScreenAgent
 
                 for (var index = 0; index < stripCount; index++)
                 {
-                    var y = index == stripCount - 1 ? outHeight - stripBitmaps[index].Height : index * stripHeight;
-                    var laneHeight = stripBitmaps[index].Height;
+                    var y = index == stripCount - 1 ? outHeight - stripHeights[index] : index * stripHeight;
+                    var laneHeight = stripHeights[index];
                     var length = (int)stripBuffers[index].Length;
                     stripHeader[0] = (byte)(y & 0xFF);
                     stripHeader[1] = (byte)((y >> 8) & 0xFF);
@@ -280,6 +684,13 @@ internal static class ScreenAgent
                 }
 
                 output.Flush();
+                _statFrames++;
+                _statMs += stopwatch.Elapsed.TotalMilliseconds;
+                if (_statFrames >= 60)
+                {
+                    Warn(string.Format("perf: 60 frames, avg {0:F1}ms, waits {1}, nochange {2}", _statMs / 60, _statWait, _statNoChange));
+                    _statFrames = 0; _statMs = 0; _statWait = 0; _statNoChange = 0;
+                }
             }
             catch (Exception error)
             {
