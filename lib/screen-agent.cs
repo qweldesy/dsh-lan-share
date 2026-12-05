@@ -1,4 +1,4 @@
-﻿// dsh-lan-share screen agent.
+// dsh-lan-share screen agent.
 //
 // Compiled on demand with the .NET Framework C# compiler that ships with
 // Windows (csc.exe). It captures the whole desktop and injects mouse and
