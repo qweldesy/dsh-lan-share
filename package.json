@@ -1,8 +1,8 @@
 {
   "name": "dsh-lan-share",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Share the live DeepSeek Harness GUI with another DSH over the local network (PIN pairing, one shared agent).",
+  "description": "Share the live DeepSeek Harness GUI and the Windows desktop (view + control) with another device over the local network (PIN pairing, one shared agent).",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -14,6 +14,8 @@
   "files": [
     "lib/index.js",
     "lib/client.js",
+    "lib/screen.js",
+    "lib/screen-agent.cs",
     "cordis.patch.yml",
     "README.md"
   ],
