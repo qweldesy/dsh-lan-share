@@ -1,6 +1,6 @@
 {
   "name": "dsh-lan-share",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "private": true,
   "description": "Share the live DeepSeek Harness GUI and the Windows desktop (view + control) with another device over the local network (PIN pairing, one shared agent).",
   "type": "module",
